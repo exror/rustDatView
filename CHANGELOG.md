@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.0
+
+- Drop multiple files from Explorer as one batch, with a preview of the filenames and whether the drop will open or add sources.
+- Mask a selected chart interval or keep just that range without changing source data. Remove display filters above the chart.
+- Hold Space and drag to pan without switching tools, or page through a recording with Page Up and Page Down. The chart toolbar’s **?** lists gestures.
+- Search and sort table rows, filter by an exact value or missing data, hide and restore rows, and copy values without display rounding. Table filters are saved in sessions.
+
 ## 1.1.0
 
 Documentation, and logs that open correctly when their units are written in less common ways.

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use super::theme;
 use crate::{
-    panes::{Annotation, ColorBy, LineDraw, PaneGrouping},
+    panes::{Annotation, ColorBy, FilterMode, LineDraw, PaneGrouping, RangeRule},
     settings::Settings,
     workspace::{Mode, Workspace},
 };
@@ -85,6 +85,272 @@ fn color_label(color: ColorBy) -> &'static str {
     }
 }
 
+/// What a chart selection does to the plotted samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MaskAction {
+    /// Show only the selected X interval.
+    Keep,
+    /// Hide the selected X interval.
+    Hide,
+}
+
+/// Mask the selected X interval on every plotted series by adding (or
+/// re-enabling) an unscoped X-only `RangeRule` for the current mode. Source data
+/// is untouched; the caller rebuilds the workspace when this returns true.
+/// Invalid or empty selections and masks already in force change nothing.
+pub(crate) fn mask_selection(
+    workspace: &mut Workspace,
+    range: [f64; 2],
+    action: MaskAction,
+) -> bool {
+    if !range.iter().all(|value| value.is_finite()) {
+        return false;
+    }
+    let (lo, hi) = (range[0].min(range[1]), range[0].max(range[1]));
+    if lo >= hi {
+        return false;
+    }
+    let action = match action {
+        MaskAction::Keep => FilterMode::Keep,
+        MaskAction::Hide => FilterMode::Exclude,
+    };
+    let bounds = [Some(lo), Some(hi), None, None];
+    let mode = workspace.mode;
+    if let Some(rule) = workspace.rules.iter_mut().find(|rule| {
+        rule.mode == mode
+            && rule.target.is_empty()
+            && rule.bounds == bounds
+            && rule.action == action
+    }) {
+        return !std::mem::replace(&mut rule.enabled, true);
+    }
+    workspace.rules.push(RangeRule {
+        enabled: true,
+        mode,
+        target: String::new(),
+        bounds,
+        action,
+    });
+    true
+}
+
+fn bound_text(
+    axis: &str,
+    lo: Option<f64>,
+    hi: Option<f64>,
+    format: &dyn Fn(f64) -> String,
+) -> Option<String> {
+    match (lo, hi) {
+        (Some(a), Some(b)) => Some(format!("{axis} {} – {}", format(a), format(b))),
+        (Some(a), None) => Some(format!("{axis} ≥ {}", format(a))),
+        (None, Some(b)) => Some(format!("{axis} ≤ {}", format(b))),
+        (None, None) => None,
+    }
+}
+
+/// One-line description of a rule for its chip: what it does, where, and to which series.
+fn mask_text(
+    rule: &RangeRule,
+    format_x: &dyn Fn(f64) -> String,
+    format_y: &dyn Fn(f64) -> String,
+    target: Option<&str>,
+) -> String {
+    let [xmin, xmax, ymin, ymax] = rule.bounds;
+    let region: Vec<String> = [
+        bound_text("X", xmin, xmax, format_x),
+        bound_text("Y", ymin, ymax, format_y),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let mut text = match (rule.action, region.is_empty()) {
+        (FilterMode::Keep, false) => format!("Keeping only {}", region.join(", ")),
+        (FilterMode::Exclude, false) => format!("Hiding {}", region.join(", ")),
+        (FilterMode::Keep, true) => "Keeping every value".to_owned(),
+        (FilterMode::Exclude, true) => "Hiding every value".to_owned(),
+    };
+    if let Some(target) = target {
+        text.push_str(" · ");
+        text.push_str(target);
+    }
+    text
+}
+
+/// Active masks of the current mode as removable chips. Returns true when a rule
+/// changed, so the caller rebuilds the plotted series.
+fn mask_chips(
+    ui: &mut egui::Ui,
+    workspace: &mut Workspace,
+    settings: &Settings,
+    tokens: theme::Tokens,
+) -> bool {
+    let mode = workspace.mode;
+    let precision = settings.precision;
+    let unit = workspace.series.first().map_or("", |first| {
+        if workspace.series.iter().all(|s| s.unit == first.unit) {
+            first.unit.as_str()
+        } else {
+            ""
+        }
+    });
+    let chips: Vec<(usize, String)> = workspace
+        .rules
+        .iter()
+        .enumerate()
+        .filter(|(_, rule)| rule.mode == mode)
+        .map(|(index, rule)| {
+            let target = (!rule.target.is_empty()).then(|| {
+                let id = RangeRule::target_id(&rule.target);
+                workspace
+                    .series
+                    .iter()
+                    .find(|s| Some(s.id) == id || s.key == rule.target || s.label == rule.target)
+                    .map_or("unavailable series", |s| s.label.as_str())
+            });
+            let y_unit = target
+                .and_then(|label| workspace.series.iter().find(|s| s.label == label))
+                .map_or(unit, |s| s.unit.as_str());
+            let text = mask_text(
+                rule,
+                &|x| x_readout(workspace, x, precision),
+                &|y| dv_chart::format::format_value(y, y_unit, precision),
+                target,
+            );
+            (index, text)
+        })
+        .collect();
+    if chips.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    let mut remove: Vec<usize> = Vec::new();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            egui::RichText::new("Masks")
+                .size(11.5)
+                .color(tokens.text_muted),
+        )
+        .on_hover_text(
+            "Display masks hide or keep parts of the data on the chart; source data is unchanged. Edit them in Inspector → Filters.",
+        );
+        for (index, text) in &chips {
+            let rule = &mut workspace.rules[*index];
+            let active = rule.enabled;
+            egui::Frame::new()
+                .fill(if active {
+                    tokens.accent_soft
+                } else {
+                    tokens.surface
+                })
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    if active {
+                        tokens.accent.gamma_multiply(0.45)
+                    } else {
+                        tokens.border
+                    },
+                ))
+                .corner_radius(10)
+                .inner_margin(egui::Margin::symmetric(6, 1))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        changed |= ui
+                            .checkbox(&mut rule.enabled, "")
+                            .on_hover_text(if active {
+                                "Turn this mask off"
+                            } else {
+                                "Turn this mask back on"
+                            })
+                            .changed();
+                        let label = egui::RichText::new(text).size(12.0);
+                        ui.label(if active {
+                            label.color(tokens.text)
+                        } else {
+                            label.color(tokens.text_muted).strikethrough()
+                        });
+                        let close = ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(super::icons::CLOSE)
+                                        .family(theme::icon_family())
+                                        .size(12.0),
+                                )
+                                .frame(false)
+                                .min_size(egui::vec2(18.0, 18.0)),
+                            )
+                            .on_hover_text("Remove this mask");
+                        if close.clicked() {
+                            remove.push(*index);
+                        }
+                    });
+                });
+        }
+        if chips.len() > 1
+            && ui
+                .small_button("Clear all")
+                .on_hover_text("Remove every mask in this mode")
+                .clicked()
+        {
+            remove = chips.iter().map(|(index, _)| *index).collect();
+        }
+    });
+    if !remove.is_empty() {
+        let mut index = 0;
+        workspace.rules.retain(|_| {
+            index += 1;
+            !remove.contains(&(index - 1))
+        });
+        changed = true;
+    }
+    changed
+}
+
+/// Mouse and keyboard navigation, listed in the order people try them.
+fn navigation_help(ui: &mut egui::Ui, tokens: theme::Tokens) {
+    const ROWS: [(&str, &str); 17] = [
+        ("Scroll", "Zoom X around the cursor"),
+        ("Shift + scroll, or sideways scroll", "Pan X"),
+        ("Ctrl + scroll, or scroll on the Y axis", "Zoom Y"),
+        (
+            "Right-drag, middle-drag, Space + drag",
+            "Pan (Shift or the Y axis also pans Y)",
+        ),
+        ("Ctrl + drag", "Zoom to a box"),
+        ("Drag (Select tool)", "Select an X range"),
+        (
+            "Drag selection edges or body",
+            "Resize or move the selection",
+        ),
+        ("Double-click selection", "Zoom to it"),
+        ("Delete / K", "Hide / keep only the selection"),
+        ("Arrow keys", "Pan 10%"),
+        ("Page Up / Page Down", "Pan one page"),
+        ("+ / −", "Zoom X"),
+        ("Home, 0 or double-click", "Fit all data"),
+        ("Alt + ← / →", "Previous / next view"),
+        ("Esc", "Clear selection"),
+        ("Overview strip", "Drag the window or its edges"),
+        ("Y axis double-click", "Auto-fit Y"),
+    ];
+    ui.label(egui::RichText::new("Navigate the chart").strong());
+    ui.add_space(4.0);
+    egui::Grid::new("chart-navigation-help")
+        .num_columns(2)
+        .spacing([14.0, 4.0])
+        .show(ui, |ui| {
+            for (gesture, effect) in ROWS {
+                ui.label(egui::RichText::new(gesture).size(12.0).color(tokens.text));
+                ui.label(
+                    egui::RichText::new(effect)
+                        .size(12.0)
+                        .color(tokens.text_secondary),
+                );
+                ui.end_row();
+            }
+        });
+}
+
 /// Draw the chart toolbar and interactive surface. The returned response carries
 /// hover, selection, view and context-menu information for the rest of the app.
 pub(crate) fn show(
@@ -96,6 +362,7 @@ pub(crate) fn show(
     inspector_visible: &mut bool,
 ) -> ChartResponse {
     let mut regroup = false;
+    let mut rules_changed = false;
     let mut toolbar_view_changed = false;
     let tokens = theme::Tokens::for_dark(theme::is_dark(ui.ctx()));
     ui.horizontal(|ui| {
@@ -108,7 +375,7 @@ pub(crate) fn show(
             (
                 Tool::Pan,
                 "Pan",
-                "Drag to pan. Right or middle drag pans with any tool",
+                "Drag to pan. Right drag, middle drag or Space+drag pans with any tool",
             ),
             (
                 Tool::Zoom,
@@ -261,6 +528,9 @@ pub(crate) fn show(
             {
                 *inspector_visible = !*inspector_visible;
             }
+            ui.menu_button("?", |ui| navigation_help(ui, tokens))
+                .response
+                .on_hover_text("Mouse and keyboard navigation");
             if let Some(range) = state.selection {
                 if super::widgets::icon_button(ui, super::icons::CLOSE, "Clear selection · Esc")
                     .clicked()
@@ -282,17 +552,51 @@ pub(crate) fn show(
                     }
                     toolbar_view_changed = true;
                 }
-            } else if !workspace.series.is_empty() && ui.available_width() > 330.0 {
+                let wide = ui.available_width() > 420.0;
+                let mut masked = None;
+                if ui
+                    .button(if wide { "Keep selection" } else { "Keep" })
+                    .on_hover_text(
+                        "Show only the selected X interval on every series. Reversible with the mask chip below · K",
+                    )
+                    .clicked()
+                {
+                    masked = Some(MaskAction::Keep);
+                }
+                if ui
+                    .button(if wide { "Hide selection" } else { "Hide" })
+                    .on_hover_text(
+                        "Hide the selected X interval on every series. Reversible with the mask chip below · Delete",
+                    )
+                    .clicked()
+                {
+                    masked = Some(MaskAction::Hide);
+                }
+                if let Some(action) = masked {
+                    if mask_selection(workspace, range, action) {
+                        rules_changed = true;
+                    }
+                    state.selection = None;
+                    toolbar_view_changed = true;
+                }
+            } else if !workspace.series.is_empty() && ui.available_width() > 400.0 {
                 ui.label(
-                    egui::RichText::new("Drag to select  ·  Scroll to zoom  ·  Right-drag to pan")
-                        .size(11.5)
-                        .color(tokens.text_muted),
+                    egui::RichText::new(match state.tool {
+                        Tool::Select => {
+                            "Drag to select  ·  Scroll to zoom  ·  Right-drag or Space+drag to pan"
+                        }
+                        Tool::Pan => "Drag to pan  ·  Scroll to zoom  ·  Shift+scroll pans",
+                        Tool::Zoom => "Drag a box to zoom  ·  Scroll to zoom  ·  Right-drag to pan",
+                    })
+                    .size(11.5)
+                    .color(tokens.text_muted),
                 );
             }
         });
     });
     ui.add_space(2.0);
-    if regroup {
+    rules_changed |= mask_chips(ui, workspace, settings, tokens);
+    if regroup || rules_changed {
         workspace.rebuild();
     }
     let dark = theme::is_dark(ui.ctx());
@@ -323,6 +627,32 @@ pub(crate) fn show(
             egui::FontId::proportional(14.0),
             tokens.text_secondary,
         );
+    }
+    let mask_key = (response.response.hovered() || response.response.has_focus())
+        && !ui.ctx().text_edit_focused();
+    if let Some(range) = state.selection.filter(|_| mask_key) {
+        let action = ui.ctx().input_mut(|input| {
+            if !input.modifiers.is_none() {
+                None
+            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+                || input.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
+            {
+                Some(MaskAction::Hide)
+            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::K) {
+                Some(MaskAction::Keep)
+            } else {
+                None
+            }
+        });
+        if let Some(action) = action {
+            if mask_selection(workspace, range, action) {
+                workspace.rebuild();
+            }
+            state.selection = None;
+            response.selection_changed = true;
+            toolbar_view_changed = true;
+            ui.ctx().request_repaint();
+        }
     }
     let mut pane_changed = false;
     match response.pane_action.as_ref() {
@@ -380,7 +710,7 @@ pub(crate) fn show(
         response.view_changed = true;
         ui.ctx().request_repaint();
     }
-    response.view_changed |= toolbar_view_changed || regroup;
+    response.view_changed |= toolbar_view_changed || regroup || rules_changed;
     response
 }
 
@@ -855,5 +1185,133 @@ pub(crate) fn x_readout(workspace: &Workspace, x: f64, precision: usize) -> Stri
                 .map_or("", |channel| channel.unit.as_str());
             dv_chart::format::format_value(x, unit, precision)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::Source;
+    use dv_core::{DataFrame, Table};
+
+    fn workspace() -> Workspace {
+        let mut w = Workspace::new(false);
+        w.tables.tabs.push(Table::from_df(
+            DataFrame::from_floats(
+                ["Time [s]", "Power [W]"],
+                vec![vec![10., 11., 12., 13.], vec![4., 8., 12., 16.]],
+            )
+            .unwrap(),
+            "run",
+        ));
+        w.sources.push(Source {
+            path: "run.csv".into(),
+            name: "run".into(),
+            ..Default::default()
+        });
+        w.x_key = Some("time".into());
+        w.selected.push("power".into());
+        w.data_changed();
+        w.rebuild();
+        w
+    }
+
+    fn visible(w: &Workspace) -> Vec<f64> {
+        w.series[0]
+            .y
+            .iter()
+            .map(|y| if y.is_nan() { -1.0 } else { *y })
+            .collect()
+    }
+
+    #[test]
+    fn hiding_and_keeping_a_selection_are_inclusive_and_leave_the_source_alone() {
+        let mut w = workspace();
+        assert!(mask_selection(&mut w, [11., 12.], MaskAction::Hide));
+        w.rebuild();
+        assert_eq!(visible(&w), [4., -1., -1., 16.]);
+        w.rules.clear();
+        assert!(mask_selection(&mut w, [11., 12.], MaskAction::Keep));
+        w.rebuild();
+        assert_eq!(visible(&w), [-1., 8., 12., -1.]);
+        assert_eq!(
+            w.tables.tabs[0].data.column(1).floats().unwrap(),
+            &[10., 11., 12., 13.]
+        );
+        assert_eq!(
+            w.tables.tabs[0].data.column(2).floats().unwrap(),
+            &[4., 8., 12., 16.]
+        );
+    }
+
+    #[test]
+    fn repeated_masks_reuse_the_rule_and_reversed_ranges_are_normalized() {
+        let mut w = workspace();
+        assert!(mask_selection(&mut w, [12., 11.], MaskAction::Hide));
+        assert!(!mask_selection(&mut w, [11., 12.], MaskAction::Hide));
+        assert_eq!(w.rules.len(), 1);
+        assert_eq!(w.rules[0].bounds, [Some(11.), Some(12.), None, None]);
+        assert_eq!(w.rules[0].action, FilterMode::Exclude);
+        // A switched-off mask comes back instead of being duplicated.
+        w.rules[0].enabled = false;
+        assert!(mask_selection(&mut w, [11., 12.], MaskAction::Hide));
+        assert!(w.rules[0].enabled);
+        assert_eq!(w.rules.len(), 1);
+        // Keeping the same interval is a different mask.
+        assert!(mask_selection(&mut w, [11., 12.], MaskAction::Keep));
+        assert_eq!(w.rules.len(), 2);
+    }
+
+    #[test]
+    fn empty_and_non_finite_selections_add_nothing() {
+        let mut w = workspace();
+        for range in [
+            [11., 11.],
+            [f64::NAN, 12.],
+            [11., f64::INFINITY],
+            [f64::NEG_INFINITY, f64::INFINITY],
+        ] {
+            assert!(!mask_selection(&mut w, range, MaskAction::Hide));
+            assert!(!mask_selection(&mut w, range, MaskAction::Keep));
+        }
+        assert!(w.rules.is_empty());
+    }
+
+    #[test]
+    fn keep_masks_narrow_each_other_and_hide_masks_accumulate() {
+        let mut w = workspace();
+        mask_selection(&mut w, [10., 12.], MaskAction::Keep);
+        mask_selection(&mut w, [11., 13.], MaskAction::Keep);
+        w.rebuild();
+        assert_eq!(visible(&w), [-1., 8., 12., -1.]);
+        w.rules.clear();
+        mask_selection(&mut w, [10., 10.5], MaskAction::Hide);
+        mask_selection(&mut w, [12.5, 14.], MaskAction::Hide);
+        w.rebuild();
+        assert_eq!(visible(&w), [-1., 8., 12., -1.]);
+    }
+
+    #[test]
+    fn mask_text_describes_open_bounds_empty_rules_and_targets() {
+        let x = |v: f64| format!("{v}s");
+        let y = |v: f64| format!("{v}W");
+        let mut rule = RangeRule {
+            enabled: true,
+            mode: Mode::Signals,
+            target: String::new(),
+            bounds: [Some(1.), Some(2.), None, None],
+            action: FilterMode::Exclude,
+        };
+        assert_eq!(mask_text(&rule, &x, &y, None), "Hiding X 1s – 2s");
+        rule.action = FilterMode::Keep;
+        rule.bounds = [Some(1.), None, None, Some(9.)];
+        assert_eq!(
+            mask_text(&rule, &x, &y, Some("Power")),
+            "Keeping only X ≥ 1s, Y ≤ 9W · Power"
+        );
+        rule.bounds = [None; 4];
+        assert_eq!(mask_text(&rule, &x, &y, None), "Keeping every value");
+        rule.action = FilterMode::Exclude;
+        assert_eq!(mask_text(&rule, &x, &y, None), "Hiding every value");
     }
 }

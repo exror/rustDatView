@@ -2,7 +2,7 @@
 //! are deliberately not included: sources are reloaded in the background.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     path::{Path, PathBuf},
 };
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     export::FigureOptions,
     panes::{Annotation, PaneSettings, RangeRule},
-    ui::{chart_view::ChartOptions, stats_dock::StatsSettings},
+    ui::{chart_view::ChartOptions, stats_dock::StatsSettings, table_view::TableFilters},
     workspace::{Mode, ModeOptions, Source, Workspace},
 };
 
@@ -42,6 +42,8 @@ pub(crate) struct Session {
     pub panes: PaneSettings,
     pub annotations: Vec<Annotation>,
     pub rules: Vec<RangeRule>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub table_filters: BTreeMap<String, TableFilters>,
     pub follow: bool,
     pub chart: ChartState,
     pub chart_options: ChartOptions,
@@ -52,6 +54,7 @@ pub(crate) struct Session {
 /// Chart and dock state returned exactly once when an asynchronous restore
 /// finishes. Transient hover/drag/decimation state is intentionally absent.
 pub(crate) struct RestoredView {
+    pub table_filters: BTreeMap<String, TableFilters>,
     pub chart: ChartState,
     pub chart_options: ChartOptions,
     pub figure_options: FigureOptions,
@@ -173,6 +176,7 @@ impl Session {
             panes: workspace.panes.clone(),
             annotations: workspace.annotations.clone(),
             rules: workspace.rules.clone(),
+            table_filters: BTreeMap::new(),
             follow: workspace.follow,
             chart: chart.persistent_snapshot(),
             chart_options: chart_options.clone(),
@@ -308,6 +312,9 @@ impl Session {
                     .collect();
                 entry.source.path = replacement.clone();
                 let new_slot = entry.source.stable_key();
+                if let Some(filters) = self.table_filters.remove(&old_slot) {
+                    self.table_filters.insert(new_slot.clone(), filters);
+                }
                 if let Some(slot) = self.panes.source_slots.remove(&old_slot) {
                     self.panes.source_slots.insert(new_slot.clone(), slot);
                 }
@@ -445,6 +452,7 @@ impl Restore {
             panes,
             annotations,
             rules,
+            table_filters,
             follow,
             chart,
             chart_options,
@@ -475,6 +483,7 @@ impl Restore {
             workspace.x_key = x_key;
             workspace.pipeline = pipeline;
             return Some(RestoredView {
+                table_filters,
                 chart,
                 chart_options,
                 figure_options,
@@ -603,6 +612,7 @@ impl Restore {
             }
         }
         Some(RestoredView {
+            table_filters,
             chart,
             chart_options,
             figure_options,
@@ -1375,7 +1385,14 @@ mod tests {
 
         let replacement = dir.file("replacement.csv");
         std::fs::write(&replacement, "Time_[s],A_[W],B_[V]\n0,1,2\n1,3,4\n").unwrap();
+        let filters: TableFilters =
+            serde_json::from_value(serde_json::json!({"query":"sensor"})).unwrap();
+        saved.table_filters.insert(old_slot_key.clone(), filters);
         assert_eq!(saved.relocate(&input, &replacement).unwrap(), 1);
+        assert!(!saved.table_filters.contains_key(&old_slot_key));
+        assert!(saved
+            .table_filters
+            .contains_key(&saved.sources[0].source.stable_key()));
         let new_id = crate::series::series_id(&saved.sources[0].source, &key);
         assert!(!saved.chart.hidden.contains(&old_id));
         assert!(saved.chart.hidden.contains(&new_id));

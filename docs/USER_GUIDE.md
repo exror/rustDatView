@@ -36,6 +36,8 @@ Without files, the window shows a welcome screen:
 
 You can also drop files anywhere on the window, or pass them on the [command line](#command-line).
 
+Select multiple files in Explorer and drag them together. The preview shows the batch size and up to four filenames. Check **Open** (replace) or **Add** (keep current sources) before releasing. Run rustDatView without administrator privileges so Windows accepts drops from Explorer. Drop a `.dvsession` on its own.
+
 ## Window layout
 
 | Area | What it holds |
@@ -225,6 +227,7 @@ A channel plotted with several sources checked appears once per source, labelled
 | Panes | Pane grouping and series colours |
 | Display | Grid, legend, crosshair and axis options |
 | Zoom to selection, clear selection | Shown while a range is selected |
+| Hide or keep a selection | Drag across X, then hide that interval or keep only that interval. Also available on right-click. Applies to all series in this mode. |
 | Inspector button | Show or hide the inspector |
 
 ### Mouse and keyboard
@@ -233,7 +236,8 @@ A channel plotted with several sources checked appears once per source, labelled
 | --- | --- |
 | Select a range | Drag (Select tool). Drag the edges to resize, drag inside to move. Click outside to clear |
 | Box zoom | Ctrl+drag, or drag with the Zoom tool |
-| Pan X | Right- or middle-drag with any tool, or drag with the Pan tool. Shift+wheel, ←/→ (10%) |
+| Pan X | Right- or middle-drag with any tool, hold Space and drag, or drag with the Pan tool. Shift+wheel, ←/→ (10%), Page Up/Page Down (90%) |
+| Mask X | With a selection and the pointer over the chart, Delete or Backspace hides the range. K keeps only that range. |
 | Pan Y too | Hold Shift while panning, or start the pan on the Y axis |
 | Zoom X | Wheel or pinch; +/− on the keyboard |
 | Zoom Y of one pane | Ctrl+wheel, or wheel over the Y axis |
@@ -431,6 +435,10 @@ Filters hide samples without changing the data. **Add filter**, then choose:
 
 Hidden samples are left out of the chart and of the statistics. Each filter can be switched off with **Enabled**. Filters belong to the mode they were created in.
 
+Use the masks above the chart to compare the filtered and original signals: uncheck a mask to pause it, check it to bring it back, or click its × to remove it. The raw table is unchanged.
+
+![Selecting an interval in the two benchmark examples to hide it or keep it](images/benchmark-selection.png)
+
 ## New channels and formulas
 
 **Data → New channel…** (Ctrl+N), the **{ }** button or right-click a channel → **New channel from this** opens the dialog.
@@ -516,7 +524,16 @@ Switch views with the top-bar buttons or Ctrl+1 to Ctrl+4. The statistics dock a
 
 ### Table view
 
-The raw rows of one source (choose it in the box when several are open). **Find a column…** filters the columns, not the rows. Missing values show as `—`. In Signals mode the table follows the chart cursor, and clicking a row moves the chart cursor to it.
+![Raw CPU benchmark samples at the cursor with selection totals above the grid](images/benchmark-table.png)
+
+Choose a source at the top of the table. In Signals mode the table follows the chart cursor to the nearest visible row, and clicking a row moves the chart cursor to it.
+
+- **Find a column…** narrows the columns shown. **Find rows…** looks for every word, ignoring case. Search across the row or choose a specific column.
+- Click a header to cycle through ascending, descending and original order. Missing values (`—`) sort last. Right-click the header to show or hide missing values, select the column or copy its name.
+- Right-click a cell to **Keep only this value**, **Exclude this value** or **Copy exact value**. Remove individual filters above the grid. **Hide selected rows** works on the current selection, even after sorting. **Restore** brings hidden rows back without removing other filters.
+- Click a cell and Shift-click another to select a rectangle. Click the row number to select a row. Use the arrow keys, Home, End or Page Up/Down to move; hold Shift to extend. Click the numeric selection summary to copy it.
+- **Ctrl+C** copies a selection. The **Copy** menu includes headers or the whole filtered view in its current order. Paste directly into a spreadsheet. For wide tables, Shift-scroll horizontally or middle-drag in either direction.
+- **Reset view** clears row searches, sorting, filters and hidden rows. These settings are separate per source and saved in sessions. If a source’s row count changes, hidden rows are reset. Table filters do not change the plot or the source file. Use **Copy view** for the filtered rows, not **Export data**.
 
 ### Info view
 

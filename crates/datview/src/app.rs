@@ -60,6 +60,127 @@ enum ToastAction {
     UndoSplit { parent: String, parts: Vec<String> },
 }
 
+// A single Explorer drop may span several frames. Dispatch once, since a
+// second Replace job would cancel the first in the background loader.
+#[derive(Default)]
+struct DropBatch {
+    paths: Vec<PathBuf>,
+    add: bool,
+    deadline: f64,
+}
+
+#[cfg(windows)]
+fn append_modifier(_: egui::Modifiers) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(key: i32) -> i16;
+    }
+    // Explorer owns focus during the drag. SAFETY: VK_CONTROL and VK_SHIFT
+    // are documented virtual keys and the call takes no pointer arguments.
+    unsafe { GetAsyncKeyState(0x11) < 0 || GetAsyncKeyState(0x10) < 0 }
+}
+
+#[cfg(not(windows))]
+fn append_modifier(modifiers: egui::Modifiers) -> bool {
+    modifiers.ctrl || modifiers.shift
+}
+
+impl DropBatch {
+    fn update(&mut self, ctx: &egui::Context, has_sources: bool) -> Option<(Vec<PathBuf>, bool)> {
+        let (now, hovered, modifiers) = ctx.input(|i| {
+            if !i.raw.dropped_files.is_empty() {
+                if self.paths.is_empty() {
+                    self.add = append_modifier(i.modifiers);
+                }
+                self.paths
+                    .extend(i.raw.dropped_files.iter().map(|f| f.path().to_owned()));
+                self.deadline = i.time + 0.12;
+            }
+            (i.time, i.raw.hovered_files.len(), i.modifiers)
+        });
+        let collecting = !self.paths.is_empty();
+        if collecting && now >= self.deadline {
+            return Some((std::mem::take(&mut self.paths), self.add));
+        }
+        if !collecting && hovered == 0 {
+            return None;
+        }
+
+        let count = if collecting {
+            self.paths.len()
+        } else {
+            hovered
+        };
+        let add = has_sources
+            && if collecting {
+                self.add
+            } else {
+                append_modifier(modifiers)
+            };
+        let verb = if add { "Add" } else { "Open" };
+        let noun = if count == 1 { "file" } else { "files" };
+        let tokens = theme::Tokens::for_dark(theme::is_dark(ctx));
+        ctx.request_repaint_after(Duration::from_millis(25));
+        egui::Area::new(egui::Id::unique("file-drop-preview"))
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(tokens.raised)
+                    .stroke(Stroke::new(2., tokens.accent))
+                    .corner_radius(12)
+                    .inner_margin(20)
+                    .show(ui, |ui| {
+                        ui.set_width(330.);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(icons::UPLOAD)
+                                    .family(theme::icon_family())
+                                    .size(24.)
+                                    .color(tokens.accent),
+                            );
+                            ui.heading(format!("{verb} {count} {noun}"));
+                        });
+                        ui.add_space(8.);
+                        for index in 0..count.min(4) {
+                            let name = if collecting {
+                                self.paths[index]
+                                    .file_name()
+                                    .map(|s| s.to_string_lossy().into_owned())
+                            } else {
+                                ctx.input(|i| {
+                                    i.raw.hovered_files[index]
+                                        .path
+                                        .as_ref()
+                                        .and_then(|p| p.file_name())
+                                        .map(|s| s.to_string_lossy().into_owned())
+                                })
+                            };
+                            if let Some(name) = name {
+                                ui.add(egui::Label::new(name).truncate());
+                            }
+                        }
+                        if count > 4 {
+                            ui.weak(format!("+ {} more", count - 4));
+                        }
+                        if has_sources {
+                            ui.add_space(8.);
+                            ui.label(
+                                RichText::new(if add {
+                                    "Keeps current sources open"
+                                } else {
+                                    "Replaces current sources · Hold Ctrl to add"
+                                })
+                                .color(tokens.text_secondary),
+                            );
+                        }
+                    });
+            });
+        None
+    }
+}
+
 struct SessionOverrides {
     mode: Option<Mode>,
     plot_options: Option<serde_json::Value>,
@@ -99,6 +220,7 @@ pub(crate) struct DatView {
     session_overrides: Option<SessionOverrides>,
     startup_selection: Option<(Option<usize>, Vec<usize>)>,
     deferred_paths: Vec<PathBuf>,
+    drop_batch: DropBatch,
     startup_format: Option<String>,
     loading_started: Option<Instant>,
     last_title: String,
@@ -200,6 +322,7 @@ impl DatView {
             session_overrides: None,
             startup_selection: selection,
             deferred_paths: Vec::new(),
+            drop_batch: DropBatch::default(),
             startup_format: launch.format,
             loading_started: None,
             last_title: String::new(),
@@ -328,6 +451,7 @@ impl DatView {
         }
         if !add {
             self.chart = dv_chart::ChartState::default();
+            self.table = TableView::default();
             self.restore = None;
             self.session_path = None;
             self.cursor = None;
@@ -394,8 +518,10 @@ impl DatView {
             &self.stats.settings,
             self.restore.as_ref(),
         )
-        .and_then(|session| session.save(&path))
-        {
+        .and_then(|mut session| {
+            session.table_filters = self.table.snapshot(&self.workspace);
+            session.save(&path)
+        }) {
             Ok(()) => {
                 Self::remember(&mut self.settings.recent_sessions, path.clone());
                 self.session_path = Some(path);
@@ -446,6 +572,7 @@ impl DatView {
             self.restore.as_ref(),
         );
         match snapshot.and_then(|mut session| {
+            session.table_filters = self.table.snapshot(&self.workspace);
             session.relocate(&original, replacement)?;
             session.begin(&mut self.workspace)
         }) {
@@ -600,6 +727,7 @@ impl DatView {
                 self.chart_options = view.chart_options;
                 self.figure_options = view.figure_options;
                 self.stats.restore_settings(view.stats);
+                self.table.restore(view.table_filters);
                 if let Some(overrides) = self.session_overrides.take() {
                     if let Some(value) = &overrides.plot_options {
                         if let Err(error) = set_plot_options(&mut self.workspace, value) {
@@ -1216,6 +1344,23 @@ impl DatView {
                 }
                 ui.close();
             }
+            if let Some(range) = self.chart.selection {
+                use ui::chart_view::{mask_selection, MaskAction};
+                for (label, action) in [
+                    ("Hide selected range", MaskAction::Hide),
+                    ("Keep only selected range", MaskAction::Keep),
+                ] {
+                    if ui
+                        .button(label)
+                        .on_hover_text("Display filter for all series in this mode")
+                        .clicked()
+                    {
+                        rebuild |= mask_selection(&mut self.workspace, range, action);
+                        self.chart.selection = None;
+                        ui.close();
+                    }
+                }
+            }
             if ui.button("Fit all").clicked() {
                 self.chart.fit_all();
                 ui.close();
@@ -1700,16 +1845,25 @@ impl eframe::App for DatView {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
         self.update_loading(&ctx);
-        let dropped = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .map(|file| file.path().to_path_buf())
-                .collect::<Vec<_>>()
-        });
-        if !dropped.is_empty() {
-            let add = ctx.input(|i| i.modifiers.ctrl || i.modifiers.shift);
-            self.open_paths(dropped, add, None);
+        if let Some((mut paths, add)) = self
+            .drop_batch
+            .update(&ctx, !self.workspace.tables.is_empty())
+        {
+            paths.retain(|p| !p.is_dir());
+            if paths.is_empty() {
+                self.notify("Drop files instead of folders", true);
+            } else if paths.iter().any(|p| {
+                p.extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("dvsession"))
+            }) {
+                if paths.len() == 1 {
+                    self.open_session(paths.remove(0));
+                } else {
+                    self.notify("Drop a session separately from data files", true);
+                }
+            } else {
+                self.open_paths(paths, add, None);
+            }
         }
         // Files that hold 2D fields but no real signals (VTK image data, for
         // example) open straight in the Fields view.
@@ -1912,6 +2066,114 @@ impl eframe::App for DatView {
             None => {}
         }
         self.toast_overlay(root, &ctx);
+    }
+}
+
+#[cfg(test)]
+mod drop_tests {
+    use super::*;
+    use eframe::App;
+
+    #[derive(Debug)]
+    struct NativeFile(PathBuf);
+
+    impl egui::DroppedFile for NativeFile {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            std::fs::read(&self.0).map_err(|e| e.to_string())
+        }
+    }
+
+    #[test]
+    fn explorer_files_arriving_in_separate_frames_open_together() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = DatView::new(&cc, Launch::default());
+        let mut frame = eframe::Frame::_new_kittest();
+        let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+        for (time, file) in [
+            (0., Some("cpu-benchmark-eco.csv")),
+            (0.04, Some("cpu-benchmark-performance.csv")),
+            (0.2, None),
+        ] {
+            let mut input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280., 800.),
+                )),
+                ..Default::default()
+            };
+            if let Some(name) = file {
+                input
+                    .dropped_files
+                    .push(std::sync::Arc::new(NativeFile(examples.join(name))));
+            }
+            ctx.run_ui(input, |root| app.ui(root, &mut frame))
+                .textures_delta
+                .clear();
+        }
+        let start = Instant::now();
+        while app.workspace.loading.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(15));
+            app.update_loading(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.workspace.tables.len(), 2);
+        assert_ne!(
+            app.workspace.tables.tabs[0].filename,
+            app.workspace.tables.tabs[1].filename
+        );
+        let mut render = |app: &mut DatView, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440., 900.),
+                    )),
+                    ..Default::default()
+                },
+                |root| app.ui(root, &mut frame),
+            );
+            output.textures_delta.clear();
+            output
+        };
+        render(&mut app, vec![]);
+        app.chart.selection = Some([1., 2.]);
+        let output = render(&mut app, vec![]);
+        let hide = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if matches!(t.galley.text(), "Hide selection" | "Hide") => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("selection exposes the chart mask button");
+        for pressed in [true, false] {
+            render(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(hide),
+                    egui::Event::PointerButton {
+                        pos: hide,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+        assert_eq!(app.workspace.rules.len(), 1);
+        assert!(app.chart.selection.is_none());
+        app.view = View::Table;
+        let output = render(&mut app, vec![]);
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Text(t) if t.galley.text().contains("rows"))));
     }
 }
 

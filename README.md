@@ -26,11 +26,16 @@ The executable is not code-signed, so SmartScreen may ask for confirmation the f
 
 ## The everyday loop
 
+![Two benchmark CSVs: drag to measure an interval, hide it and inspect the original rows in Table](docs/images/benchmark-mask.gif)
+
+Try it with **Open sample data → Compare two benchmark runs**, or drop `cpu-benchmark-eco.csv` and `cpu-benchmark-performance.csv` together from `examples`.
+
 1. **Open** — drag files onto the window, use <kbd>Ctrl</kbd>+<kbd>O</kbd>, or pass them on the command line. Hold <kbd>Ctrl</kbd> while dropping to add to what is already open. Large files load in the background.
 2. **See** — rustDatView picks the time axis and a sensible first set of channels (package power, effective clock, package temperature for CPU logs) and stacks them in panes by unit: Power · W, Clock · MHz, Temperature · °C, Flags · Yes/No.
 3. **Find channels** — type in the channel search (<kbd>Ctrl</kbd>+<kbd>F</kbd>): `core clock`, `vrm | soc`, `gpu temp`. Click to plot, <kbd>Shift</kbd>-click for a range, <kbd>Alt</kbd>-click to plot only that channel. Each channel shows its unit and a sparkline.
 4. **Read values** — hover anywhere: every pane shows the value of every series at that instant, and a time pill marks the position.
 5. **Select a range** — drag across the chart. The statistics dock instantly shows min, mean, max, standard deviation, P99 and **energy** (W integrated over seconds, shown in J, kJ or Wh) for that range. Double-click inside it to zoom in.
+   To exclude a bad stretch, right-click and choose **Hide selected range**. **Keep only selected range** does the inverse. Toggle masks above the chart to compare results without changing the source.
 6. **Share** — <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd> copies the chart as an image; <kbd>Ctrl</kbd>+<kbd>E</kbd> exports PNG, SVG, PDF or EPS with a live preview. Statistics copy straight into Excel.
 
 ## Navigating the chart

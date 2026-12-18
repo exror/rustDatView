@@ -126,6 +126,8 @@ struct Drag {
     plot: Rect,
     x: Axis,
     y: Axis,
+    /// X extent of the data this drag may pan over.
+    full_x: [f64; 2],
     selection: Option<[f64; 2]>,
     before: View,
     moved: bool,
@@ -182,6 +184,41 @@ fn zoom(axis: Axis, center: f64, factor: f64) -> [f64; 2] {
         axis.value(center * (1.0 - factor)),
         axis.value(center + (1.0 - center) * factor),
     )
+}
+/// Keep a panned view from leaving the data entirely: a quarter of the view
+/// (or all of the data, if it is smaller) stays over `full`. Views that were
+/// already outside, and invalid ranges, are returned unchanged.
+fn clamp_pan(range: [f64; 2], full: [f64; 2], scale: Scale) -> [f64; 2] {
+    if !valid_range(range, scale) || !valid_range(full, scale) {
+        return range;
+    }
+    let log = scale == Scale::Log10;
+    let map = |v: f64| if log { v.log10() } else { v };
+    let (r0, r1, f0, f1) = (map(range[0]), map(range[1]), map(full[0]), map(full[1]));
+    let keep = ((r1 - r0) * 0.25).min(f1 - f0);
+    let by = if r1 < f0 + keep {
+        f0 + keep - r1
+    } else if r0 > f1 - keep {
+        f1 - keep - r0
+    } else {
+        return range;
+    };
+    let unmap = |v: f64| if log { 10f64.powf(v) } else { v };
+    [unmap(r0 + by), unmap(r1 + by)]
+}
+/// `axis` moved by `delta` view widths, limited to the data in `full`.
+fn pan_range(axis: Axis, delta: f64, full: [f64; 2]) -> [f64; 2] {
+    if clamp_pan(axis.range, full, axis.scale) != axis.range {
+        return shift(axis, delta);
+    }
+    clamp_pan(shift(axis, delta), full, axis.scale)
+}
+fn full_x_of(layout: &Layout, config: &ChartConfig<'_>, pane: &PaneLayout) -> [f64; 2] {
+    if config.link_x {
+        layout.full_x
+    } else {
+        pane.full_x
+    }
 }
 fn plot_at(layout: &Layout, pos: Pos2) -> Option<&PaneLayout> {
     layout.panes.iter().find(|p| {
@@ -245,6 +282,7 @@ fn drag_start(
         plot: pane.plot,
         x: pane.x,
         y: pane.y,
+        full_x: pane.full_x,
         selection: state.selection,
         before: View::capture(state),
         moved: false,
@@ -302,7 +340,7 @@ fn update_drag(
         Kind::Pan => {
             let dx = f64::from((pos.x - drag.origin.x) / drag.plot.width().max(1.0));
             let dy = f64::from((pos.y - drag.origin.y) / drag.plot.height().max(1.0));
-            set_x(state, config, drag.pane, shift(drag.x, dx));
+            set_x(state, config, drag.pane, pan_range(drag.x, dx, drag.full_x));
             if (shift_held || drag.origin.x < drag.plot.left()) && dy != 0.0 {
                 set_y(state, drag.pane, shift(drag.y, -dy), drag.y.scale);
             }
@@ -372,6 +410,8 @@ pub(crate) fn handle(
         )
     });
     let pointer = ctx.input(|i| i.pointer.hover_pos()).or(pos);
+    // Holding Space turns the primary button into a pan from any tool.
+    let space = ctx.input(|i| i.key_down(Key::Space)) && !ctx.text_edit_focused();
     state.highlighted = pointer
         .filter(|p| action_at(layout, *p).is_none())
         .and_then(|p| legend_at(layout, p))
@@ -395,7 +435,9 @@ pub(crate) fn handle(
         } else if action_at(layout, pos).is_some() || legend_at(layout, pos).is_some() {
             CursorIcon::PointingHand
         } else if let Some(pl) = plot_at(layout, pos) {
-            if state.tool == Tool::Select
+            if space {
+                CursorIcon::Grab
+            } else if state.tool == Tool::Select
                 && matches!(
                     selection_hit(state.selection, pl.x, pl.plot, pos),
                     SelectionHit::Left | SelectionHit::Right
@@ -509,6 +551,8 @@ pub(crate) fn handle(
                         drag.x = full;
                         drag.selection = Some(view);
                         drag
+                    } else if space {
+                        drag_start(Kind::Pan, button, pos, pl, state)
                     } else if mods.ctrl || state.tool == Tool::Zoom {
                         drag_start(Kind::BoxZoom, button, pos, pl, state)
                     } else if state.tool == Tool::Pan {
@@ -526,6 +570,9 @@ pub(crate) fn handle(
                     drag_start(Kind::Pan, button, pos, pl, state)
                 };
                 drag.current = pos;
+                if !matches!(drag.kind, Kind::Overview(_)) {
+                    drag.full_x = full_x_of(layout, config, pl);
+                }
                 state.runtime.drag = Some(drag);
             }
         }
@@ -659,7 +706,11 @@ pub(crate) fn handle(
                         state,
                         config,
                         pl.id,
-                        shift(pl.x, f64::from(d / pl.plot.width().max(1.0))),
+                        pan_range(
+                            pl.x,
+                            f64::from(d / pl.plot.width().max(1.0)),
+                            full_x_of(layout, config, pl),
+                        ),
                     );
                 } else {
                     let factor = if (pinch - 1.0).abs() > 0.0001 {
@@ -710,11 +761,18 @@ pub(crate) fn handle(
             handled = true;
         } else if let Some(pl) = pl {
             let before = View::capture(state);
+            let full = full_x_of(layout, config, pl);
             if key(Key::ArrowLeft) {
-                set_x(state, config, pl.id, shift(pl.x, 0.1));
+                set_x(state, config, pl.id, pan_range(pl.x, 0.1, full));
                 handled = true;
             } else if key(Key::ArrowRight) {
-                set_x(state, config, pl.id, shift(pl.x, -0.1));
+                set_x(state, config, pl.id, pan_range(pl.x, -0.1, full));
+                handled = true;
+            } else if key(Key::PageUp) {
+                set_x(state, config, pl.id, pan_range(pl.x, 0.9, full));
+                handled = true;
+            } else if key(Key::PageDown) {
+                set_x(state, config, pl.id, pan_range(pl.x, -0.9, full));
                 handled = true;
             } else if key(Key::Plus) || key(Key::Equals) {
                 set_x(state, config, pl.id, zoom(pl.x, 0.5, 0.8));
@@ -732,6 +790,8 @@ pub(crate) fn handle(
                 for key in [
                     Key::ArrowLeft,
                     Key::ArrowRight,
+                    Key::PageUp,
+                    Key::PageDown,
                     Key::Home,
                     Key::Num0,
                     Key::Escape,
@@ -778,6 +838,7 @@ mod tests {
                 plot,
                 x: axis,
                 y: axis,
+                full_x: [0.0, 100.0],
                 selection: None,
                 before: View::default(),
                 moved: false,
@@ -794,6 +855,84 @@ mod tests {
             assert!(state.x_view.is_some());
             assert_eq!(state.y_views.contains_key(&1), expect_y);
         }
+    }
+    #[test]
+    fn panning_stops_with_a_quarter_of_the_view_over_the_data() {
+        let full = [0.0, 100.0];
+        let view = Axis {
+            range: [40.0, 60.0],
+            scale: Scale::Linear,
+            flip: false,
+        };
+        // Free movement inside the data is untouched.
+        assert_eq!(pan_range(view, -1.0, full), [60.0, 80.0]);
+        // Far to the right: a quarter (5 units) of the 20-wide view remains.
+        assert_eq!(pan_range(view, -50.0, full), [95.0, 115.0]);
+        // Far to the left.
+        assert_eq!(pan_range(view, 50.0, full), [-15.0, 5.0]);
+        // A view wider than the data keeps all of the data in reach instead of
+        // a quarter of the view.
+        let wide = Axis {
+            range: [-100.0, 300.0],
+            scale: Scale::Linear,
+            flip: false,
+        };
+        assert_eq!(pan_range(wide, -10.0, full), [0.0, 400.0]);
+        // A view that already left the data can be panned back without a snap.
+        let outside = Axis {
+            range: [200.0, 220.0],
+            scale: Scale::Linear,
+            flip: false,
+        };
+        assert_eq!(pan_range(outside, 0.5, full), [190.0, 210.0]);
+        // Logarithmic axes keep the same fraction of the view in decades.
+        let log = Axis {
+            range: [1.0, 10.0],
+            scale: Scale::Log10,
+            flip: false,
+        };
+        let clamped = pan_range(log, -50.0, [1.0, 1000.0]);
+        assert!((clamped[0] / 10f64.powf(2.75) - 1.0).abs() < 1e-9);
+        assert!((clamped[1] / 10f64.powf(3.75) - 1.0).abs() < 1e-9);
+        // Unknown data extents never block panning.
+        assert_eq!(
+            clamp_pan([1e9, 1e9 + 1.0], [f64::NAN, 1.0], Scale::Linear),
+            [1e9, 1e9 + 1.0]
+        );
+    }
+    #[test]
+    fn a_pan_drag_cannot_throw_the_view_off_the_data() {
+        let plot = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(100.0, 100.0));
+        let axis = Axis {
+            range: [0.0, 100.0],
+            scale: Scale::Linear,
+            flip: false,
+        };
+        let mut state = ChartState::default();
+        let origin = Pos2::new(50.0, 50.0);
+        let mut drag = Drag {
+            kind: Kind::Pan,
+            button: PointerButton::Secondary,
+            origin,
+            current: origin,
+            pane: 1,
+            plot,
+            x: axis,
+            y: axis,
+            full_x: [0.0, 100.0],
+            selection: None,
+            before: View::default(),
+            moved: false,
+        };
+        update_drag(
+            &mut state,
+            &ChartConfig::default(),
+            &mut drag,
+            origin + Vec2::new(10_000.0, 0.0),
+            false,
+            &mut Events::default(),
+        );
+        assert_eq!(state.x_view, Some([-75.0, 25.0]));
     }
     #[test]
     fn selection_hit_edges_and_reversed_axis() {
