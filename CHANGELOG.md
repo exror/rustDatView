@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.0
+
+- In Signals, drag across the chart and press **Ctrl+C** to copy matching spreadsheet rows without leaving the chart. Choose **Copy with headers** to include column names.
+- Open **Linked table** to highlight matching rows below the chart. Click a row to move the chart cursor, or Shift-click another row to mark the interval.
+- Choose the source when comparing recordings. Copies follow the table’s sort order, row filters and column finder, and exclude intervals hidden across the chart.
+
 ## 1.2.0
 
 - Drop multiple files from Explorer as one batch, with a preview of the filenames and whether the drop will open or add sources.

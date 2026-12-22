@@ -26,7 +26,9 @@ The executable is not code-signed, so SmartScreen may ask for confirmation the f
 
 ## The everyday loop
 
-![Two benchmark CSVs: drag to measure an interval, hide it and inspect the original rows in Table](docs/images/benchmark-mask.gif)
+![Linked panes: selecting a chart interval highlights matching spreadsheet rows. Clicking a row moves the chart cursor.](docs/images/benchmark-linked.gif)
+
+In **Signals**, drag across the chart and press **Ctrl+C** to copy matching rows for Excel, or choose **Copy with headers**. With several files open, choose the source beside the copy buttons. Turn on **Linked table** to see the rows below the chart instead of statistics. Click a row to move the chart cursor.
 
 Try it with **Open sample data → Compare two benchmark runs**, or drop `cpu-benchmark-eco.csv` and `cpu-benchmark-performance.csv` together from `examples`.
 

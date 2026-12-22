@@ -1097,6 +1097,20 @@ fn tsv(
     columns: &[usize],
     headers: bool,
 ) -> String {
+    write_tsv(
+        table,
+        (first..=last).map(|p| raw_row(rows, p)),
+        columns,
+        headers,
+    )
+}
+
+fn write_tsv(
+    table: &Table,
+    raw_rows: impl Iterator<Item = usize>,
+    columns: &[usize],
+    headers: bool,
+) -> String {
     let mut out = String::new();
     if headers {
         for (index, &column) in columns.iter().enumerate() {
@@ -1107,8 +1121,7 @@ fn tsv(
         }
         out.push('\n');
     }
-    for position in first..=last {
-        let raw = raw_row(rows, position);
+    for raw in raw_rows {
         for (index, &column) in columns.iter().enumerate() {
             if index > 0 {
                 out.push('\t');
@@ -1338,6 +1351,41 @@ enum Action {
     },
 }
 
+/// Visible positions, not raw row numbers. Ordered runs need no allocation.
+#[derive(Default)]
+enum LinkedRows {
+    #[default]
+    Empty,
+    Run(std::ops::Range<usize>),
+    Scattered(Vec<usize>),
+}
+
+impl LinkedRows {
+    fn first(&self) -> Option<usize> {
+        match self {
+            Self::Empty => None,
+            Self::Run(run) => run.clone().next(),
+            Self::Scattered(rows) => rows.first().copied(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Run(run) => run.len(),
+            Self::Scattered(rows) => rows.len(),
+        }
+    }
+
+    fn contains(&self, position: usize) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Run(run) => run.contains(&position),
+            Self::Scattered(rows) => rows.binary_search(&position).is_ok(),
+        }
+    }
+}
+
 struct Clip {
     text: Option<String>,
     notice: String,
@@ -1384,6 +1432,9 @@ pub(crate) struct TableView {
     selection: Option<Selection>,
     totals: Option<(Selection, u64, Totals)>,
     last_cursor: Option<(u64, u64)>,
+    linked: LinkedRows,
+    linked_key: Option<([f64; 2], f64, u64, u64)>,
+    table_range: Option<[f64; 2]>,
     scroll_to: Option<(usize, Option<egui::Align>)>,
     reveal: Option<(usize, usize)>,
     offset: egui::Vec2,
@@ -1407,6 +1458,147 @@ struct Draw<'a> {
 }
 
 impl TableView {
+    fn shift(&self, workspace: &Workspace) -> f64 {
+        let source = &workspace.sources[self.source];
+        source.offset - if source.align_start { self.origin } else { 0.0 }
+    }
+
+    /// Refresh the link even when the table is collapsed. The X index addresses
+    /// the filtered, sorted grid, so duplicate X values and gaps stay intact.
+    pub(crate) fn link(&mut self, workspace: &Workspace, range: Option<[f64; 2]>) {
+        let Some([a, b]) = range.filter(|_| workspace.mode == Mode::Signals) else {
+            self.linked_key = None;
+            self.linked = LinkedRows::Empty;
+            self.table_range = None;
+            return;
+        };
+        self.source = self.source.min(workspace.tables.tabs.len() - 1);
+        let table = &workspace.tables.tabs[self.source];
+        let key = workspace.sources[self.source].stable_key();
+        let mut view = self.take_view(&key, table);
+        self.prepare(workspace, &mut view, &key);
+        self.states.insert(key, view);
+        self.refresh_columns(table);
+        let shift = self.shift(workspace);
+        let key = (
+            [a.min(b), a.max(b)],
+            shift,
+            self.rows_gen,
+            workspace.generation,
+        );
+        if self.linked_key == Some(key) {
+            return;
+        }
+        self.linked_key = Some(key);
+        if self.table_range != Some(key.0) {
+            self.selection = None;
+            self.reveal = None;
+            self.table_range = None;
+        }
+        self.linked = self.matching_rows(workspace, table, key.0, shift);
+        if self.table_range.is_none() {
+            self.scroll_to = self.linked.first().map(|row| (row, Some(egui::Align::Min)));
+        }
+    }
+
+    fn matching_rows(
+        &mut self,
+        workspace: &Workspace,
+        table: &Table,
+        [lo, hi]: [f64; 2],
+        shift: f64,
+    ) -> LinkedRows {
+        let Some(values) = self
+            .x_column
+            .and_then(|i| numeric_values(&table.data.column(i).data))
+        else {
+            return LinkedRows::Empty;
+        };
+        let rows = self.rows.as_deref();
+        let index = self
+            .x_index
+            .get_or_insert_with(|| build_x_index(values, rows));
+        let (ascending, positions) = match index {
+            XIndex::Missing => return LinkedRows::Empty,
+            XIndex::Ascending => (true, None),
+            XIndex::Descending => (false, None),
+            XIndex::Indexed { rows, ascending } => (*ascending, Some(rows.as_slice())),
+        };
+        let len =
+            positions.map_or_else(|| rows.map_or(values.len(), <[usize]>::len), <[usize]>::len);
+        let x = |p| values[raw_row(rows, p)] + shift;
+        let bound = |upper: bool| {
+            let (mut left, mut right) = (0, len);
+            while left < right {
+                let mid = left + (right - left) / 2;
+                let value = x(raw_row(positions, mid));
+                let before = match (ascending, upper) {
+                    (true, false) => value < lo,
+                    (true, true) => value <= hi,
+                    (false, false) => value > hi,
+                    (false, true) => value >= lo,
+                };
+                if before {
+                    left = mid + 1;
+                } else {
+                    right = mid;
+                }
+            }
+            left
+        };
+        let run = bound(false)..bound(true);
+        let masks = workspace.rules.iter().filter(|rule| {
+            rule.enabled
+                && rule.mode == Mode::Signals
+                && rule.target.is_empty()
+                && rule.bounds[2..] == [None, None]
+        });
+        if positions.is_none() && masks.clone().next().is_none() {
+            return LinkedRows::Run(run);
+        }
+        let mut matched: Vec<_> = run
+            .map(|i| raw_row(positions, i))
+            .filter(|&p| masks.clone().all(|rule| rule.accepts(x(p), 0.0)))
+            .collect();
+        if positions.is_some() {
+            matched.sort_unstable();
+        }
+        LinkedRows::Scattered(matched)
+    }
+
+    pub(crate) fn linked_count(&self) -> usize {
+        self.linked.len()
+    }
+
+    pub(crate) fn copy_linked(
+        &self,
+        workspace: &Workspace,
+        headers: bool,
+    ) -> Result<String, String> {
+        let table = &workspace.tables.tabs[self.source];
+        let cols = self.slot_columns(0, self.slot_total().saturating_sub(1), false);
+        let n = self.linked.len();
+        if n == 0 || cols.is_empty() {
+            return Err("No matching rows or columns in this table".into());
+        }
+        if n.saturating_mul(cols.len()) > MAX_COPY_CELLS {
+            return Err("Too much to copy. Select a smaller range or fewer columns.".into());
+        }
+        let rows = self.rows.as_deref();
+        match &self.linked {
+            LinkedRows::Run(run) => Ok(tsv(table, rows, run.start, run.end - 1, &cols, headers)),
+            LinkedRows::Scattered(positions) => {
+                let raw = positions.iter().map(|&p| raw_row(rows, p));
+                Ok(write_tsv(table, raw, &cols, headers))
+            }
+            LinkedRows::Empty => unreachable!(),
+        }
+    }
+
+    pub(crate) fn table_range(&self) -> Option<[f64; 2]> {
+        self.table_range
+    }
+
     /// `cursor` is a chart X coordinate. Returns the corresponding plotted X
     /// when a table row is clicked, so the application can move its cursor.
     pub(crate) fn show(
@@ -1525,8 +1717,11 @@ impl TableView {
         if self.columns.is_empty() {
             ui.label("No columns match the search.");
         }
+        if self.linked_key.is_none() {
+            self.follow_cursor(workspace, table, cursor);
+        }
+        let before = self.selection;
         self.handle_keys(ui, row_count, slots, &mut actions);
-        self.follow_cursor(workspace, table, cursor);
 
         let grid = Grid {
             table,
@@ -1536,6 +1731,7 @@ impl TableView {
             row_count,
             has_index: self.has_index,
             selection: self.selection,
+            linked: &self.linked,
             tokens,
             search: &self.search,
             scroll_to: self.scroll_to.take(),
@@ -1551,7 +1747,34 @@ impl TableView {
         }
         actions.extend(output.actions);
 
-        let outcome = self.apply(workspace, table, view, actions);
+        let mut outcome = self.apply(workspace, table, view, actions);
+        if workspace.mode == Mode::Signals && self.selection != before {
+            self.table_range = None;
+            if let Some(selection) = self.selection {
+                let (first, last) = selection.rows();
+                if first != last {
+                    if let Some(values) = self
+                        .x_column
+                        .and_then(|i| numeric_values(&table.data.column(i).data))
+                    {
+                        let shift = self.shift(workspace);
+                        let mut lo = f64::INFINITY;
+                        let mut hi = f64::NEG_INFINITY;
+                        for position in first..=last {
+                            let x = values[raw_row(self.rows.as_deref(), position)] + shift;
+                            if x.is_finite() {
+                                lo = lo.min(x);
+                                hi = hi.max(x);
+                            }
+                        }
+                        if lo <= hi {
+                            self.table_range = Some([lo, hi]);
+                            outcome.x = Some(hi);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(clip) = outcome.clip {
             if let Some(text) = clip.text {
                 ui.ctx().copy_text(text);
@@ -1622,6 +1845,7 @@ impl TableView {
                 clean_col(&column.name) == *key && (column.is_float() || column.is_datetime())
             })
         });
+        self.linked_key = None;
         self.origin = self
             .x_column
             .and_then(|index| numeric_values(&table.data.column(index).data))
@@ -2112,11 +2336,10 @@ impl TableView {
             .x_column
             .and_then(|index| numeric_values(&table.data.column(index).data))?;
         let value = values.get(raw).copied().filter(|value| value.is_finite())?;
-        let source = workspace.sources.get(self.source)?;
-        let origin = if source.align_start { self.origin } else { 0.0 };
-        let x = value - origin + source.offset;
+        let shift = self.shift(workspace);
+        let x = value + shift;
         // The chart will report this cursor back; it is already ours.
-        self.last_cursor = Some((x.to_bits(), (source.offset - origin).to_bits()));
+        self.last_cursor = Some((x.to_bits(), shift.to_bits()));
         Some(x)
     }
 
@@ -2568,6 +2791,7 @@ struct Grid<'a> {
     row_count: usize,
     has_index: bool,
     selection: Option<Selection>,
+    linked: &'a LinkedRows,
     tokens: Tokens,
     /// Column finder text; a different finder means different columns.
     search: &'a str,
@@ -2760,9 +2984,12 @@ fn show_grid(ui: &mut egui::Ui, grid: &Grid<'_>) -> GridOutput {
                 body.rows(ROW_HEIGHT, grid.row_count, |mut row| {
                     let position = row.index();
                     let raw = raw_row(rows, position);
+                    let linked = selection.is_none() && grid.linked.contains(position);
                     let mut slot = 0;
                     if !has_index {
-                        row.set_selected(selection.is_some_and(|s| s.contains(position, slot)));
+                        row.set_selected(
+                            linked || selection.is_some_and(|s| s.contains(position, slot)),
+                        );
                         let active = selection.is_some_and(|s| s.end == (position, slot));
                         let (_, response) = row.col(|ui| {
                             if active {
@@ -2797,7 +3024,9 @@ fn show_grid(ui: &mut egui::Ui, grid: &Grid<'_>) -> GridOutput {
                         slot += 1;
                     }
                     for &index in columns {
-                        row.set_selected(selection.is_some_and(|s| s.contains(position, slot)));
+                        row.set_selected(
+                            linked || selection.is_some_and(|s| s.contains(position, slot)),
+                        );
                         let active = selection.is_some_and(|s| s.end == (position, slot));
                         let data = &table.data.column(index).data;
                         let (_, response) =
@@ -3578,6 +3807,55 @@ mod tests {
         let clip = state.clip_selection(h.table(), huge, false);
         assert!(clip.text.is_none());
         assert!(clip.notice.contains("Too much"));
+    }
+
+    #[test]
+    fn chart_copy_is_inclusive_and_preserves_grid_order_and_filters() {
+        let mut h = Harness::new(sample());
+        h.workspace.x_key = Some("value".into());
+        h.workspace.sources[0].align_start = true;
+        h.workspace.sources[0].offset = 5.;
+        let key = h.workspace.sources[0].stable_key();
+        h.state.link(&h.workspace, Some([-5., -15.]));
+        assert_eq!(h.state.linked_count(), 3);
+        assert!(h.state.linked.contains(4));
+        assert!(!h.state.linked.contains(3));
+        assert_eq!(
+            h.state.copy_linked(&h.workspace, true).unwrap(),
+            "Value\tLabel\n10\tBeta\n20\talpha\n10\tgamma\n"
+        );
+        let view = h.state.states.get_mut(&key).unwrap();
+        view.set_sort(descending(1));
+        view.hide_rows(vec![1]);
+        h.state.search = "Label".into();
+        h.state.link(&h.workspace, Some([-15., -5.]));
+        assert_eq!(
+            h.state.copy_linked(&h.workspace, false).unwrap(),
+            "alpha\ngamma\n"
+        );
+        h.state.link(&h.workspace, Some([99., 100.]));
+        assert!(h.state.copy_linked(&h.workspace, false).is_err());
+    }
+
+    #[test]
+    fn descending_chart_copy_obeys_table_mask_and_chart_hide() {
+        let mut t = table(vec![DvColumn::float("Time", vec![4., 3., 2., 1., 0.])]);
+        t.mask = Some(vec![true, false, true, true, true]);
+        let mut h = Harness::new(t);
+        h.workspace.x_key = Some("time".into());
+        h.state.link(&h.workspace, Some([1., 4.]));
+        assert_eq!(
+            h.state.copy_linked(&h.workspace, false).unwrap(),
+            "4\n2\n1\n"
+        );
+        crate::ui::chart_view::mask_selection(
+            &mut h.workspace,
+            [1.5, 2.5],
+            crate::ui::chart_view::MaskAction::Hide,
+        );
+        h.workspace.rebuild();
+        h.state.link(&h.workspace, Some([1., 4.]));
+        assert_eq!(h.state.copy_linked(&h.workspace, false).unwrap(), "4\n1\n");
     }
 
     #[test]

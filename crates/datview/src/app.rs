@@ -207,6 +207,7 @@ pub(crate) struct DatView {
     dialog: Dialog,
     sidebar_visible: bool,
     stats_visible: bool,
+    linked_table: bool,
     inspector_visible: bool,
     palette_open: bool,
     palette_query: String,
@@ -309,6 +310,7 @@ impl DatView {
             dialog: Dialog::None,
             sidebar_visible: true,
             stats_visible: true,
+            linked_table: false,
             inspector_visible: false,
             palette_open: false,
             palette_query: String::new(),
@@ -628,7 +630,10 @@ impl DatView {
             ActionId::ModeNormalized => self.set_mode(Mode::Normalized),
             ActionId::ModeCompare => self.set_mode(Mode::Compare),
             ActionId::ModePolar => self.set_mode(Mode::Polar),
-            ActionId::ToggleStats => self.stats_visible = !self.stats_visible,
+            ActionId::ToggleStats => {
+                self.stats_visible = self.linked_table || !self.stats_visible;
+                self.linked_table = false;
+            }
             ActionId::ToggleSidebar => self.sidebar_visible = !self.sidebar_visible,
             ActionId::ToggleInspector => self.inspector_visible = !self.inspector_visible,
             ActionId::ToggleFollow => self.workspace.follow = !self.workspace.follow,
@@ -1101,6 +1106,85 @@ impl DatView {
         if let Some(original) = locate {
             self.locate_source(original);
         }
+    }
+
+    fn table_pane(&mut self, ui: &mut egui::Ui) {
+        let source = self.table.source;
+        let selection = self.chart.selection;
+        if let Some(x) = self.table.show(ui, &self.workspace, self.cursor) {
+            self.cursor = Some(x);
+            self.chart.set_cursor(Some(x));
+            self.chart.selection = self.table.table_range();
+            ui.ctx().request_repaint();
+        }
+        if source != self.table.source || selection != self.chart.selection {
+            self.table.link(&self.workspace, self.chart.selection);
+        }
+    }
+
+    fn link_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.toggle_value(&mut self.linked_table, "Linked table")
+                .on_hover_text("Show the spreadsheet below the chart in place of statistics");
+            if self.chart.selection.is_none() {
+                ui.weak("Drag to select rows  ·  Ctrl+C to copy");
+                return;
+            }
+            if !self.linked_table && self.workspace.sources.len() > 1 {
+                egui::ComboBox::from_id_salt("copy-source")
+                    .selected_text(&self.workspace.sources[self.table.source].name)
+                    .width(175.0)
+                    .show_ui(ui, |ui| {
+                        for (i, source) in self.workspace.sources.iter().enumerate() {
+                            if ui
+                                .selectable_value(&mut self.table.source, i, &source.name)
+                                .changed()
+                            {
+                                self.table.link(&self.workspace, self.chart.selection);
+                            }
+                        }
+                    });
+            }
+            let n = self.table.linked_count();
+            let label = if n == 1 {
+                "Copy 1 row".into()
+            } else {
+                format!("Copy {n} rows")
+            };
+            let copy = ui
+                .add_enabled(n > 0, egui::Button::new(label))
+                .on_hover_text(
+                    "Copy matching spreadsheet rows in table order, without headers · Ctrl+C",
+                )
+                .clicked();
+            let headers = ui
+                .add_enabled(n > 0, egui::Button::new("Copy with headers"))
+                .clicked();
+            let shortcut = !ui.ctx().text_edit_focused()
+                && ui.input_mut(|input| {
+                    let before = input.events.len();
+                    input
+                        .events
+                        .retain(|event| !matches!(event, egui::Event::Copy));
+                    before != input.events.len()
+                });
+            if copy || headers || shortcut {
+                match self.table.copy_linked(&self.workspace, headers) {
+                    Ok(text) => {
+                        ui.ctx().copy_text(text);
+                        self.notify(
+                            format!(
+                                "Copied {n} {} from {}",
+                                if n == 1 { "row" } else { "rows" },
+                                self.workspace.sources[self.table.source].name
+                            ),
+                            false,
+                        );
+                    }
+                    Err(message) => self.notify(message, true),
+                }
+            }
+        });
     }
 
     fn chart_context_menu(&mut self, response: &dv_chart::ChartResponse, ctx: &egui::Context) {
@@ -1932,7 +2016,18 @@ impl eframe::App for DatView {
                     }
                 });
         }
-        if has_sources && self.stats_visible && self.view == View::Chart {
+        let signals = self.workspace.mode == Mode::Signals;
+        if has_sources && matches!(self.view, View::Chart | View::Table) {
+            self.table.link(&self.workspace, self.chart.selection);
+        }
+        if has_sources && self.view == View::Chart && signals && self.linked_table {
+            egui::Panel::bottom("linked-table")
+                .resizable(true)
+                .default_size(260.0)
+                .min_size(185.0)
+                .max_size((root.available_height() * 0.58).max(185.0))
+                .show(root, |ui| self.table_pane(ui));
+        } else if has_sources && self.stats_visible && self.view == View::Chart {
             let tokens = theme::Tokens::for_dark(theme::is_dark(&ctx));
             // Room for a toolbar, a header and about six rows; never fewer than three.
             egui::Panel::bottom("stats")
@@ -1997,6 +2092,9 @@ impl eframe::App for DatView {
                         if ui::mode_bar::show(ui, &mut self.workspace) {
                             self.workspace.rebuild();
                         }
+                        if signals {
+                            self.link_bar(ui);
+                        }
                         let response = ui::chart_view::show(
                             ui,
                             &mut self.workspace,
@@ -2005,14 +2103,16 @@ impl eframe::App for DatView {
                             &mut self.chart_options,
                             &mut self.inspector_visible,
                         );
+                        if response.response.hovered() {
+                            self.chart.set_cursor(None);
+                        }
+                        if response.selection_changed {
+                            ctx.request_repaint();
+                        }
                         self.cursor = response.hover.as_ref().map(|hover| hover.x).or(self.cursor);
                         self.chart_context_menu(&response, &ctx);
                     }
-                    View::Table => {
-                        if let Some(x) = self.table.show(ui, &self.workspace, self.cursor) {
-                            self.cursor = Some(x);
-                        }
-                    }
+                    View::Table => self.table_pane(ui),
                     View::Info => self.info.show(ui, &self.workspace),
                     View::Fields => {
                         if let Some(message) = self.fields.show(ui) {
@@ -2143,7 +2243,23 @@ mod drop_tests {
         };
         render(&mut app, vec![]);
         app.chart.selection = Some([1., 2.]);
+        let output = render(&mut app, vec![egui::Event::Copy]);
+        let text = output
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                egui::OutputCommand::CopyText(text) => Some(text),
+                _ => None,
+            })
+            .expect("Ctrl+C copies from the chart with the table closed");
+        assert!(text.contains('\t') && text.lines().count() > 1);
+        assert!(!text.contains("CPU Package Power"));
+        assert_eq!(text.lines().count(), app.table.linked_count());
+        app.linked_table = true;
         let output = render(&mut app, vec![]);
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Text(t) if t.galley.text().contains("Find rows"))));
         let hide = output
             .shapes
             .iter()

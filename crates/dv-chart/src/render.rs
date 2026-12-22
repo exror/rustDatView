@@ -1746,9 +1746,17 @@ fn hover_at(
     panes: &[Pane<'_>],
     pointer: Option<Pos2>,
 ) -> Option<Hover> {
-    let pos = pointer?;
-    let pl = layout.panes.iter().find(|p| p.plot.contains(pos))?;
-    let x = pl.x.at_x(pl.plot, pos.x);
+    let (pl, x) = if let Some(pos) = pointer {
+        let pl = layout.panes.iter().find(|p| p.plot.contains(pos))?;
+        (pl, pl.x.at_x(pl.plot, pos.x))
+    } else {
+        let x = state.cursor()?;
+        let pl = layout.panes.iter().find(|p| {
+            p.x.x(p.plot, x)
+                .is_some_and(|px| (p.plot.left()..=p.plot.right()).contains(&px))
+        })?;
+        (pl, x)
+    };
     let mut values = Vec::new();
     for pane in panes
         .iter()
